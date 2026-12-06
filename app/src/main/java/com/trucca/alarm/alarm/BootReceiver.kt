@@ -4,9 +4,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** Lắng nghe BOOT_COMPLETED, MY_PACKAGE_REPLACED, TIME_SET, TIMEZONE_CHANGED để đặt lại báo thức. */
+/** Sau khởi động máy / cập nhật app / đổi giờ: đặt lại cả 3 loại báo thức. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         ShiftAlarmScheduler.rescheduleNext(context)
+        FreeAlarmScheduler.rescheduleAll(context)
+        CountdownScheduler.rescheduleOnBoot(context)
     }
 }

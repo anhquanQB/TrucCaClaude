@@ -38,4 +38,11 @@ class SettingsStore(context: Context) {
         set(v) {
             p.edit().putInt("pulse_ms", v.coerceIn(1000, 6000)).apply()
         }
+
+    /** Đánh thức Huawei Sức khỏe khi báo thức bắt đầu và mỗi lần chạy lại sau TẮT 1 PHÚT. */
+    var wakeHealth: Boolean
+        get() = p.getBoolean("wake_health", true)
+        set(v) {
+            p.edit().putBoolean("wake_health", v).apply()
+        }
 }

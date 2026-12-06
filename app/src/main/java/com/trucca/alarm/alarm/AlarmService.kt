@@ -106,7 +106,7 @@ class AlarmService : Service() {
         stopSound()
         if (store.sound) startSound()
         launchPopup()
-        if (store.watchSync) wakeHuaweiHealth()
+        if (store.wakeHealth) wakeHuaweiHealth()
         handler.removeCallbacksAndMessages(null)
         handler.post(pulse)
     }
@@ -126,6 +126,7 @@ class AlarmService : Service() {
                 resumeFromSnooze = false
                 if (store.sound) startSound()
                 launchPopup()
+                if (store.wakeHealth) wakeHuaweiHealth()
             }
             doPulse()
             handler.postDelayed(this, store.pulseMs.toLong())

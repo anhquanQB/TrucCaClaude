@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -28,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -45,11 +48,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import com.trucca.alarm.alarm.AlarmService
+import com.trucca.alarm.alarm.AlarmTrigger
+import com.trucca.alarm.alarm.CountdownScheduler
+import com.trucca.alarm.alarm.FreeAlarmScheduler
+import com.trucca.alarm.alarm.FreeAlarmStore
 import com.trucca.alarm.alarm.ShiftAlarmScheduler
 import com.trucca.alarm.data.SettingsStore
 import com.trucca.alarm.model.Roster
@@ -83,7 +89,7 @@ fun MainScreen() {
         store.myKip = k
         ShiftAlarmScheduler.rescheduleNext(ctx)
     }
-    val tabs = listOf("🏠" to "Trang chủ", "📅" to "Lịch tháng", "⚙️" to "Cài đặt")
+    val tabs = listOf("🏠" to "Trang chủ", "📅" to "Lịch", "⏰" to "Báo thức", "⚙️" to "Cài đặt")
 
     Scaffold(
         containerColor = BgColor,
@@ -104,6 +110,7 @@ fun MainScreen() {
             when (tab) {
                 0 -> HomeTab(now, myKip)
                 1 -> CalendarTab(now, myKip)
+                2 -> AlarmsTab(now)
                 else -> SettingsTab(store, myKip, setKip)
             }
         }
@@ -306,6 +313,7 @@ private fun SettingsTab(store: SettingsStore, myKip: Char, setKip: (Char) -> Uni
     var sound by remember { mutableStateOf(store.sound) }
     var watch by remember { mutableStateOf(store.watchSync) }
     var pulse by remember { mutableIntStateOf(store.pulseMs) }
+    var wake by remember { mutableStateOf(store.wakeHealth) }
 
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -354,6 +362,10 @@ private fun SettingsTab(store: SettingsStore, myKip: Char, setKip: (Char) -> Uni
                 Switch(checked = watch, onCheckedChange = { watch = it; store.watchSync = it })
             }
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Đánh thức Huawei Sức khỏe", Modifier.weight(1f), color = Color.White)
+                Switch(checked = wake, onCheckedChange = { wake = it; store.wakeHealth = it })
+            }
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Nhịp rung", Modifier.weight(1f), color = Color.White)
                 Chip("−", false) { store.pulseMs = pulse - 200; pulse = store.pulseMs }
                 Text("%.1f giây".format(pulse / 1000.0), Modifier.padding(horizontal = 12.dp), color = Color.White, style = TNUM)
@@ -365,13 +377,6 @@ private fun SettingsTab(store: SettingsStore, myKip: Char, setKip: (Char) -> Uni
             Text("Quyền hệ thống", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Spacer(Modifier.height(8.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassButton("THỬ BÁO THỨC", Modifier.fillMaxWidth()) {
-                    val i = Intent(ctx, AlarmService::class.java)
-                        .setAction(AlarmService.ACTION_START)
-                        .putExtra(AlarmService.EXTRA_TITLE, "Thử báo thức • Kíp $myKip")
-                        .putExtra(AlarmService.EXTRA_TEXT, "Kiểm tra rung điện thoại & đồng hồ")
-                    ContextCompat.startForegroundService(ctx, i)
-                }
                 if (Build.VERSION.SDK_INT >= 33) {
                     GlassButton("Cấp quyền thông báo", Modifier.fillMaxWidth()) {
                         notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -403,6 +408,175 @@ private fun openSettings(ctx: Context, intent: Intent) {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         } catch (_: Exception) {
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Báo thức (nhập giờ • đếm ngược • thử)
+
+@Composable
+private fun Stepper(label: String, value: Int, max: Int, step: Int, onChange: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), color = Color.White)
+        Chip("−", false) { onChange((value - step).coerceAtLeast(0)) }
+        Text("%02d".format(value), Modifier.width(56.dp), color = Color.White, textAlign = TextAlign.Center, fontSize = 20.sp, fontWeight = FontWeight.Bold, style = TNUM)
+        Chip("+", false) { onChange((value + step).coerceAtMost(max)) }
+    }
+}
+
+@Composable
+private fun AlarmsTab(now: LocalDateTime) {
+    val ctx = LocalContext.current
+    val store = remember { FreeAlarmStore(ctx) }
+    var rev by remember { mutableIntStateOf(0) }
+    val alarms = rev.let { store.all() }
+
+    var cdH by remember { mutableIntStateOf(0) }
+    var cdM by remember { mutableIntStateOf(10) }
+    var cdS by remember { mutableIntStateOf(0) }
+    val remaining = CountdownScheduler.remainingMs(ctx)
+
+    var inH by remember { mutableStateOf("") }
+    var inM by remember { mutableStateOf("") }
+    var inLabel by remember { mutableStateOf("") }
+    var inDaily by remember { mutableStateOf(false) }
+    var err by remember { mutableStateOf("") }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // ---- Thử báo thức
+        GlassCard {
+            Text("Thử báo thức", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("Rung + đổ chuông điện thoại, đánh thức Huawei Sức khỏe, đẩy sang đồng hồ.", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            GlassButton("THỬ BÁO THỨC", Modifier.fillMaxWidth()) {
+                AlarmTrigger.fire(ctx, "Thử báo thức", "Kiểm tra chuông, rung và đồng hồ")
+            }
+        }
+
+        // ---- Đếm ngược
+        GlassCard {
+            Text("Báo thức đếm ngược", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.height(6.dp))
+            if (remaining > 0L) {
+                Text(
+                    fmtDuration(Duration.ofMillis(remaining + 999L)),
+                    color = Accent, fontSize = 40.sp, fontWeight = FontWeight.Bold, style = TNUM,
+                    modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(8.dp))
+                GlassButton("HỦY ĐẾM NGƯỢC", Modifier.fillMaxWidth()) {
+                    CountdownScheduler.cancel(ctx)
+                    rev++
+                }
+            } else {
+                Stepper("Giờ", cdH, 23, 1) { cdH = it }
+                Stepper("Phút", cdM, 59, 1) { cdM = it }
+                Stepper("Giây", cdS, 59, 5) { cdS = it }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("5 phút", false) { cdH = 0; cdM = 5; cdS = 0 }
+                    Chip("10 phút", false) { cdH = 0; cdM = 10; cdS = 0 }
+                    Chip("30 phút", false) { cdH = 0; cdM = 30; cdS = 0 }
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassButton("BẮT ĐẦU ĐẾM NGƯỢC", Modifier.fillMaxWidth()) {
+                    val total = cdH * 3600L + cdM * 60L + cdS
+                    if (total > 0L) {
+                        CountdownScheduler.start(ctx, total)
+                        rev++
+                    }
+                }
+            }
+        }
+
+        // ---- Báo thức nhập giờ
+        GlassCard {
+            Text("Báo thức tự do", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = inH, onValueChange = { inH = it.filter { c -> c.isDigit() }.take(2) },
+                    label = { Text("Giờ") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(84.dp)
+                )
+                Text(":", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = inM, onValueChange = { inM = it.filter { c -> c.isDigit() }.take(2) },
+                    label = { Text("Phút") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(84.dp)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = inLabel, onValueChange = { inLabel = it.take(40) },
+                label = { Text("Ghi chú (không bắt buộc)") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Lặp lại hằng ngày", Modifier.weight(1f), color = Color.White)
+                Switch(checked = inDaily, onCheckedChange = { inDaily = it })
+            }
+            if (err.isNotEmpty()) {
+                Text(err, color = Color(0xFFFF8A84), fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(6.dp))
+            GlassButton("THÊM BÁO THỨC", Modifier.fillMaxWidth()) {
+                val h = inH.toIntOrNull()
+                val m = inM.toIntOrNull()
+                if (h == null || m == null || h !in 0..23 || m !in 0..59) {
+                    err = "Nhập giờ 0–23 và phút 0–59."
+                } else {
+                    err = ""
+                    val a = store.add(h, m, inLabel.trim(), inDaily)
+                    FreeAlarmScheduler.schedule(ctx, a)
+                    inH = ""; inM = ""; inLabel = ""; inDaily = false
+                    rev++
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            if (alarms.isEmpty()) {
+                Text("Chưa có báo thức nào.", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
+            }
+            alarms.forEach { a ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("%02d:%02d".format(a.hour, a.minute), color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, style = TNUM)
+                        val sub = (if (a.label.isBlank()) "" else a.label + " • ") +
+                            (if (a.daily) "Hằng ngày" else "Một lần")
+                        Text(sub, color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp)
+                        if (a.enabled) {
+                            val t = FreeAlarmScheduler.nextTime(a, now)
+                            Text("Kế tiếp: %02d/%02d %02d:%02d".format(t.dayOfMonth, t.monthValue, t.hour, t.minute), color = Accent, fontSize = 12.sp, style = TNUM)
+                        }
+                    }
+                    Switch(checked = a.enabled, onCheckedChange = {
+                        val u = a.copy(enabled = it)
+                        store.update(u)
+                        FreeAlarmScheduler.schedule(ctx, u)
+                        rev++
+                    })
+                    Spacer(Modifier.width(8.dp))
+                    Chip("✕", false) {
+                        FreeAlarmScheduler.cancel(ctx, a.id)
+                        store.remove(a.id)
+                        rev++
+                    }
+                }
+            }
         }
     }
 }
